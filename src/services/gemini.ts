@@ -1,6 +1,7 @@
 import { GoogleGenAI, Type } from "@google/genai";
 import { ScriptLine, Script, ScriptAnnotation } from "../types";
-import { addWavHeader } from "../utils/audio";
+import { buildWavBlob } from "../utils/audio";
+import { audioCache } from "./audioCache";
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || "" });
 
@@ -274,7 +275,7 @@ export async function generateAudio(
 
   if (!isPro && ttsProvider === 'chirp') {
     // CHIRP MODE (Cheaper/Default): Minimal prompt
-    prompt = cleanText;
+    prompt = 'say in a neutral, flat, monotone delivery: "' + cleanText + '"';
   } else {
     // GEMINI or PRO MODE: Detailed guidance
     const pauseText = annotations
