@@ -23,3 +23,10 @@ export interface Script {
 }
 
 export type AppStage = 'input' | 'parsing' | 'confirm' | 'role-select' | 'generating' | 'practice';
+
+export interface LiveSession {
+  session: any;
+  audioContext: AudioContext;
+  stream: MediaStream;
+  processor: ScriptProcessorNode;
+}

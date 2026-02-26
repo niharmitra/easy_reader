@@ -5,35 +5,36 @@
 
 import React, { useState, useCallback, useRef, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { 
-  Upload, 
-  FileText, 
-  User, 
-  CheckCircle2, 
-  Play, 
-  Mic, 
-  Settings2, 
+import {
+  Upload,
+  FileText,
+  User,
+  CheckCircle2,
+  Play,
+  Mic,
+  Settings2,
   ChevronRight,
   Loader2,
   RotateCcw,
   Volume2,
   X,
-  Download
+  Download,
+  AlertCircle
 } from 'lucide-react';
 import { useDropzone } from 'react-dropzone';
-import { clsx, type ClassValue } from 'clsx';
-import { twMerge } from 'tailwind-merge';
 
 import Markdown from 'react-markdown';
 
-import { AppStage, Script, ScriptLine, ScriptAnnotation } from './types';
+import { AppStage, Script, ScriptLine, ScriptAnnotation, LiveSession } from './types';
 import { parseScript, generateAudio } from './services/gemini';
 import { extractTextFromPdf } from './utils/pdf';
+import { cn } from './utils/cn';
 import { GoogleGenAI, LiveServerMessage, Modality, Type } from "@google/genai";
 
-function cn(...inputs: ClassValue[]) {
-  return twMerge(clsx(inputs));
-}
+// Named constants
+const MAX_INPUT_CHARS = 100000;
+const PARSE_DELAY_MS = 5000;
+const RATE_LIMIT_WAIT_SECONDS = 60;
 
 export default function App() {
   const [stage, setStage] = useState<AppStage>('input');
@@ -44,7 +45,6 @@ export default function App() {
   const [isPro, setIsPro] = useState(false);
   const [isAdvancedParsing, setIsAdvancedParsing] = useState(false);
   const [ttsProvider, setTtsProvider] = useState<'gemini' | 'chirp'>('chirp');
-  const [isGenerating, setIsGenerating] = useState(false);
   const [genStatus, setGenStatus] = useState<'idle' | 'running' | 'paused' | 'waiting' | 'error'>('idle');
   const [waitTimeRemaining, setWaitTimeRemaining] = useState(0);
   const [consecutiveErrors, setConsecutiveErrors] = useState(0);
@@ -53,9 +53,34 @@ export default function App() {
   const [isPracticing, setIsPracticing] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
-  
+  const [practiceError, setPracticeError] = useState<string | null>(null);
+
   const audioRefs = useRef<Record<string, HTMLAudioElement>>({});
-  const liveSessionRef = useRef<any>(null);
+  const liveSessionRef = useRef<LiveSession | null>(null);
+  const currentLineIndexRef = useRef(-1);
+
+  // Keep ref in sync with state
+  useEffect(() => {
+    currentLineIndexRef.current = currentLineIndex;
+  }, [currentLineIndex]);
+
+  // --- Helpers ---
+
+  const cleanupAudioRefs = useCallback(() => {
+    (Object.values(audioRefs.current) as HTMLAudioElement[]).forEach(audio => {
+      if (audio.src.startsWith('blob:')) {
+        URL.revokeObjectURL(audio.src);
+      }
+    });
+    audioRefs.current = {};
+  }, []);
+
+  const updateLine = useCallback((lineId: string, updates: Partial<ScriptLine>) => {
+    setScript(prev => prev ? {
+      ...prev,
+      lines: prev.lines.map(l => l.id === lineId ? { ...l, ...updates } : l)
+    } : null);
+  }, []);
 
   // --- Handlers ---
 
@@ -65,7 +90,7 @@ export default function App() {
       return;
     }
 
-    if (text.length > 100000) {
+    if (text.length > MAX_INPUT_CHARS) {
       const proceed = confirm("This script is very long (>100k characters). The AI might truncate the response or fail to parse it correctly. We recommend uploading one scene at a time. Proceed anyway?");
       if (!proceed) return;
     }
@@ -101,10 +126,18 @@ export default function App() {
       try {
         const text = await file.text();
         const parsed = JSON.parse(text);
-        
-        // Basic validation
+
+        // Validate structure
         if (!parsed.lines || !Array.isArray(parsed.lines)) {
           throw new Error("Invalid script JSON format. Missing 'lines' array.");
+        }
+
+        // Validate individual lines
+        for (let i = 0; i < parsed.lines.length; i++) {
+          const line = parsed.lines[i];
+          if (typeof line.character !== 'string' || typeof line.text !== 'string') {
+            throw new Error(`Line ${i}: each line must have 'character' and 'text' as strings.`);
+          }
         }
 
         console.log("Loaded pre-parsed script from JSON.");
@@ -123,19 +156,19 @@ export default function App() {
       setStage('parsing');
       try {
         const text = await extractTextFromPdf(file);
-        handleTextSubmit(text);
-      } catch (error) {
+        await handleTextSubmit(text);
+      } catch (error: any) {
         console.error(error);
-        alert("Failed to read PDF.");
+        alert(`Failed to read PDF: ${error.message}`);
         setStage('input');
       }
     } else {
       try {
         const text = await file.text();
-        handleTextSubmit(text);
-      } catch (error) {
+        await handleTextSubmit(text);
+      } catch (error: any) {
         console.error(error);
-        alert("Failed to read text file.");
+        alert(`Failed to read text file: ${error.message}`);
         setStage('input');
       }
     }
@@ -167,13 +200,7 @@ export default function App() {
     setUserRole(role);
     if (!script) return;
 
-    // Cleanup old audio URLs
-    (Object.values(audioRefs.current) as HTMLAudioElement[]).forEach(audio => {
-      if (audio.src.startsWith('blob:')) {
-        URL.revokeObjectURL(audio.src);
-      }
-    });
-    audioRefs.current = {};
+    cleanupAudioRefs();
 
     const updatedLines: ScriptLine[] = script.lines.map(line => ({
       ...line,
@@ -183,7 +210,6 @@ export default function App() {
 
     setScript({ ...script, lines: updatedLines });
     setStage('generating');
-    setIsGenerating(true);
     setGenStatus('running');
     setConsecutiveErrors(0);
   };
@@ -259,7 +285,7 @@ export default function App() {
             setConsecutiveErrors(0);
             
             console.log("[GenLoop] Free Line Success. Waiting 5s...");
-            await new Promise(resolve => setTimeout(resolve, 5000));
+            await new Promise(resolve => setTimeout(resolve, PARSE_DELAY_MS));
           } catch (err: any) {
             if (!isMounted) return;
             
@@ -276,7 +302,7 @@ export default function App() {
             if (isRateLimit) {
               setConsecutiveErrors(prev => prev + 1);
               setGenStatus('waiting');
-              setWaitTimeRemaining(60);
+              setWaitTimeRemaining(RATE_LIMIT_WAIT_SECONDS);
             } else {
               setConsecutiveErrors(0);
               setGenStatus('paused');
@@ -372,12 +398,15 @@ export default function App() {
       };
       audio.onerror = (e) => {
         console.error("Audio playback error:", e);
+        setPracticeError("Audio playback failed. Skipping to next line.");
+        setTimeout(() => setPracticeError(null), 3000);
         // Attempt to skip if audio fails
         audio.onended?.(new Event('ended') as any);
       };
       audio.play().catch(err => {
         console.error("Playback failed:", err);
-        // If playback is blocked, we might need a UI cue, but usually "Start Run" click handles it
+        setPracticeError("Could not play audio. Skipping to next line.");
+        setTimeout(() => setPracticeError(null), 3000);
       });
     }
   };
@@ -385,25 +414,27 @@ export default function App() {
   const startListening = async () => {
     if (!script || currentLineIndex === -1) return;
     setIsListening(true);
+    setPracticeError(null);
 
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
       console.error("API Key missing");
       setIsListening(false);
+      setPracticeError("API key not configured.");
       return;
     }
-    
+
     const ai = new GoogleGenAI({ apiKey });
-    
+
     const targetLine = script.lines[currentLineIndex];
-    
+
     try {
       const session = await ai.live.connect({
         model: "gemini-2.5-flash-native-audio-preview-09-2025",
         config: {
           responseModalities: [Modality.AUDIO],
-          systemInstruction: `You are a script supervisor. Listen to the user perform their line: "${targetLine.text}". 
-          The user might make slight deviations. When you are confident they have finished saying this line, 
+          systemInstruction: `You are a script supervisor. Listen to the user perform their line: "${targetLine.text}".
+          The user might make slight deviations. When you are confident they have finished saying this line,
           call the 'line_completed' function. Do not speak yourself.`,
           tools: [{
             functionDeclarations: [{
@@ -420,30 +451,35 @@ export default function App() {
         },
         callbacks: {
           onopen: () => {
-            navigator.mediaDevices.getUserMedia({ audio: true }).then(stream => {
-              const audioContext = new AudioContext({ sampleRate: 16000 });
-              const source = audioContext.createMediaStreamSource(stream);
-              const processor = audioContext.createScriptProcessor(4096, 1, 1);
-              
-              processor.onaudioprocess = (e) => {
-                const inputData = e.inputBuffer.getChannelData(0);
-                // Convert to PCM16
-                const pcm16 = new Int16Array(inputData.length);
-                for (let i = 0; i < inputData.length; i++) {
-                  pcm16[i] = Math.max(-1, Math.min(1, inputData[i])) * 0x7FFF;
-                }
-                const base64Data = btoa(String.fromCharCode(...new Uint8Array(pcm16.buffer)));
-                session.sendRealtimeInput({ media: { data: base64Data, mimeType: 'audio/pcm;rate=16000' } });
-              };
-              
-              source.connect(processor);
-              processor.connect(audioContext.destination);
-              liveSessionRef.current = { session, audioContext, stream, processor };
-            }).catch(err => {
-              console.error("Microphone access failed:", err);
-              setIsListening(false);
-              alert("Microphone access is required for the Live API.");
-            });
+            // Use async IIFE to handle mic setup with proper error handling
+            (async () => {
+              try {
+                const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                const audioContext = new AudioContext({ sampleRate: 16000 });
+                const source = audioContext.createMediaStreamSource(stream);
+                // TODO: Replace createScriptProcessor (deprecated) with AudioWorkletNode
+                const processor = audioContext.createScriptProcessor(4096, 1, 1);
+
+                processor.onaudioprocess = (e) => {
+                  const inputData = e.inputBuffer.getChannelData(0);
+                  // Convert to PCM16
+                  const pcm16 = new Int16Array(inputData.length);
+                  for (let i = 0; i < inputData.length; i++) {
+                    pcm16[i] = Math.max(-1, Math.min(1, inputData[i])) * 0x7FFF;
+                  }
+                  const base64Data = btoa(String.fromCharCode(...new Uint8Array(pcm16.buffer)));
+                  session.sendRealtimeInput({ media: { data: base64Data, mimeType: 'audio/pcm;rate=16000' } });
+                };
+
+                source.connect(processor);
+                processor.connect(audioContext.destination);
+                liveSessionRef.current = { session, audioContext, stream, processor };
+              } catch (err) {
+                console.error("Microphone access failed:", err);
+                setIsListening(false);
+                setPracticeError("Microphone access denied. Please allow microphone access and try again.");
+              }
+            })();
           },
           onmessage: async (message: LiveServerMessage) => {
             if (message.serverContent?.modelTurn?.parts) {
@@ -456,17 +492,19 @@ export default function App() {
           }
         }
       });
-    } catch (error) {
+    } catch (error: any) {
       console.error("Live API error:", error);
       setIsListening(false);
+      setPracticeError(`Live API connection failed: ${error.message || 'Unknown error'}`);
     }
   };
 
-  const handleLineCompleted = () => {
+  const handleLineCompleted = useCallback(() => {
     stopListening();
     if (!script) return;
-    
-    const nextIndex = currentLineIndex + 1;
+
+    // Use currentLineIndexRef to get the latest value and avoid stale closure
+    const nextIndex = currentLineIndexRef.current + 1;
     if (nextIndex < script.lines.length) {
       setCurrentLineIndex(nextIndex);
       if (!script.lines[nextIndex].isUser) {
@@ -478,7 +516,7 @@ export default function App() {
       setIsPracticing(false);
       setCurrentLineIndex(-1);
     }
-  };
+  }, [script]);
 
   const stopListening = () => {
     setIsListening(false);
@@ -493,19 +531,13 @@ export default function App() {
   };
 
   const reset = () => {
-    // Cleanup audio URLs
-    (Object.values(audioRefs.current) as HTMLAudioElement[]).forEach(audio => {
-      if (audio.src.startsWith('blob:')) {
-        URL.revokeObjectURL(audio.src);
-      }
-    });
-    audioRefs.current = {};
-    
+    cleanupAudioRefs();
     setStage('input');
     setScript(null);
     setUserRole(null);
     setCurrentLineIndex(-1);
     setIsPracticing(false);
+    setPracticeError(null);
     stopListening();
   };
 
@@ -906,8 +938,8 @@ export default function App() {
 
           <div className="flex gap-3">
             {isDone ? (
-              <button 
-                onClick={() => { setIsGenerating(false); setStage('practice'); }}
+              <button
+                onClick={() => setStage('practice')}
                 className="bg-zinc-900 text-white px-8 py-3 rounded-2xl font-bold hover:bg-zinc-800 flex items-center gap-2"
               >
                 Start Practice <ChevronRight className="w-4 h-4" />
@@ -1068,6 +1100,13 @@ export default function App() {
           )}
         </div>
       </div>
+
+      {practiceError && (
+        <div className="flex items-center gap-3 px-4 py-3 bg-red-50 border border-red-200 rounded-xl text-red-800 text-sm">
+          <AlertCircle className="w-4 h-4 flex-shrink-0" />
+          <span>{practiceError}</span>
+        </div>
+      )}
 
       <div className="flex-1 bg-white border border-zinc-200 rounded-[40px] overflow-hidden shadow-sm flex flex-col">
         <div className="flex-1 overflow-y-auto p-12 space-y-12 scroll-smooth">

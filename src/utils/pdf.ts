@@ -19,5 +19,9 @@ export async function extractTextFromPdf(file: File): Promise<string> {
     fullText += pageText + '\n';
   }
 
+  if (!fullText.trim()) {
+    throw new Error("No text found in PDF. This might be a scanned image. Please upload a PDF with embedded text or provide the script as a text file.");
+  }
+
   return fullText;
 }

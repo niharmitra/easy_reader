@@ -1,5 +1,5 @@
 import { GoogleGenAI, Type } from "@google/genai";
-import { ScriptLine, Script } from "../types";
+import { ScriptLine, Script, ScriptAnnotation } from "../types";
 import { addWavHeader } from "../utils/audio";
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || "" });
@@ -8,6 +8,8 @@ const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || "" });
 let globalBackoffDelay = 0;
 const MIN_BACKOFF = 0;
 const MAX_BACKOFF = 15000;
+const PARSE_DELAY_MS = 5000;
+const RETRY_JITTER_MS = 500;
 
 export async function parseScript(text: string, isAdvanced: boolean = false): Promise<Script> {
   const prompt = isAdvanced 
@@ -174,14 +176,14 @@ export async function parseScript(text: string, isAdvanced: boolean = false): Pr
   };
 }
 
-async function fetchAudioWithRetry(prompt: string, isPro: boolean, retries = 5): Promise<string> {
+async function fetchAudioWithRetry(prompt: string, isPro: boolean, retries: number = 5): Promise<string> {
   let currentAttemptDelay = isPro ? 0 : globalBackoffDelay;
 
   for (let i = 0; i < retries; i++) {
     try {
       // Apply current backoff
       if (currentAttemptDelay > 0) {
-        await new Promise(resolve => setTimeout(resolve, currentAttemptDelay + Math.random() * 500));
+        await new Promise(resolve => setTimeout(resolve, currentAttemptDelay + Math.random() * RETRY_JITTER_MS));
       }
 
       console.log(`[Gemini TTS] Requesting audio (Attempt ${i + 1}/${retries}):`, {
@@ -260,8 +262,8 @@ async function fetchAudioWithRetry(prompt: string, isPro: boolean, retries = 5):
 }
 
 export async function generateAudio(
-  text: string, 
-  annotations: any[], 
+  text: string,
+  annotations: ScriptAnnotation[],
   isPro: boolean = false,
   ttsProvider: 'gemini' | 'chirp' = 'chirp'
 ): Promise<string> {
@@ -296,7 +298,7 @@ export async function generateAudio(
   }
 
   try {
-    const base64Audio = await fetchAudioWithRetry(prompt, isPro, ttsProvider);
+    const base64Audio = await fetchAudioWithRetry(prompt, isPro, 5);
     return addWavHeader(base64Audio, 24000);
   } catch (error: any) {
     console.error("Audio generation error:", error);
