@@ -177,14 +177,18 @@ export async function parseScript(text: string, isAdvanced: boolean = false): Pr
   };
 }
 
-async function fetchAudioWithRetry(prompt: string, isPro: boolean, retries: number = 5): Promise<string> {
+async function fetchAudioWithRetry(prompt: string, isPro: boolean, retries: number = 5, signal?: AbortSignal): Promise<string> {
   let currentAttemptDelay = isPro ? 0 : globalBackoffDelay;
 
   for (let i = 0; i < retries; i++) {
+    if (signal?.aborted) throw new Error("Canceled");
     try {
       // Apply current backoff
       if (currentAttemptDelay > 0) {
-        await new Promise(resolve => setTimeout(resolve, currentAttemptDelay + Math.random() * RETRY_JITTER_MS));
+        await new Promise<void>((resolve, reject) => {
+          const id = setTimeout(resolve, currentAttemptDelay + Math.random() * RETRY_JITTER_MS);
+          signal?.addEventListener('abort', () => { clearTimeout(id); reject(new Error("Canceled")); }, { once: true });
+        });
       }
 
       console.log(`[Gemini TTS] Requesting audio (Attempt ${i + 1}/${retries}):`, {
@@ -262,8 +266,9 @@ async function fetchAudioWithRetry(prompt: string, isPro: boolean, retries: numb
   throw new Error("Failed to generate audio after multiple attempts due to rate limits.");
 }
 
-async function fetchChirpAudio(text: string, retries: number = 3): Promise<string> {
+async function fetchChirpAudio(text: string, retries: number = 3, signal?: AbortSignal): Promise<string> {
   for (let i = 0; i < retries; i++) {
+    if (signal?.aborted) throw new Error("Canceled");
     try {
       console.log(`[Chirp TTS] Requesting audio (Attempt ${i + 1}/${retries})`);
 
@@ -277,13 +282,17 @@ async function fetchChirpAudio(text: string, retries: number = 3): Promise<strin
             voice: { languageCode: 'en-US', name: 'en-US-Chirp3-HD-Achernar' },
             audioConfig: { audioEncoding: 'LINEAR16', sampleRateHertz: 24000 },
           }),
+          signal,
         }
       );
 
       if (response.status === 429 && i < retries - 1) {
         const delay = Math.pow(2, i) * 1000;
         console.warn(`[Chirp TTS] Rate limited, retrying in ${delay}ms...`);
-        await new Promise(resolve => setTimeout(resolve, delay));
+        await new Promise<void>((resolve, reject) => {
+          const id = setTimeout(resolve, delay);
+          signal?.addEventListener('abort', () => { clearTimeout(id); reject(new Error("Canceled")); }, { once: true });
+        });
         continue;
       }
 
@@ -299,6 +308,7 @@ async function fetchChirpAudio(text: string, retries: number = 3): Promise<strin
       console.log(`[Chirp TTS] Success (Attempt ${i + 1})`);
       return data.audioContent as string;
     } catch (error: any) {
+      if (error.message === "Canceled" || error.name === "AbortError") throw new Error("Canceled");
       if (i === retries - 1) throw error;
       console.warn(`[Chirp TTS] Error on attempt ${i + 1}:`, error.message);
     }
@@ -311,8 +321,9 @@ export async function generateAudio(
   annotations: ScriptAnnotation[],
   isPro: boolean = false,
   ttsProvider: 'gemini' | 'chirp' = 'chirp',
-  isAdvancedParsing: boolean = false
-): Promise<string> {
+  isAdvancedParsing: boolean = false,
+  signal?: AbortSignal
+): Promise<{ url: string; fromCache: boolean }> {
   // Strip markdown for TTS
   const cleanText = text.replace(/[*_~`]/g, '').trim();
 
@@ -324,7 +335,7 @@ export async function generateAudio(
     const cached = await audioCache.get(cacheKey);
     if (cached) {
       console.log(`[generateAudio] Cache hit for "${cleanText.substring(0, 40)}..." — skipping API call`);
-      return cached;
+      return { url: cached, fromCache: true };
     }
     console.log(`[generateAudio] Cache miss for "${cleanText.substring(0, 40)}..." — calling ${ttsProvider} API`);
 
@@ -332,7 +343,7 @@ export async function generateAudio(
 
     if (ttsProvider === 'chirp') {
       // Google Cloud Chirp 3 HD TTS
-      base64Audio = await fetchChirpAudio(cleanText);
+      base64Audio = await fetchChirpAudio(cleanText, 3, signal);
     } else {
       // Gemini TTS path
       const useAdvanced = isPro && isAdvancedParsing;
@@ -358,16 +369,16 @@ export async function generateAudio(
         ].filter(Boolean).join(" ");
       } else {
         // Minimal prompt: neutral delivery
-        prompt = 'say in a neutral, flat, monotone delivery: "' + cleanText + '"';
+        prompt = 'Use a deadpan objective delivery: "' + cleanText + '"';
       }
 
       console.log(`[Gemini TTS] Using ${useAdvanced ? 'advanced' : 'minimal'} prompt`);
-      base64Audio = await fetchAudioWithRetry(prompt, isPro, 5);
+      base64Audio = await fetchAudioWithRetry(prompt, isPro, 5, signal);
     }
 
     const wavBlob = buildWavBlob(base64Audio, 24000);
     await audioCache.set(cacheKey, wavBlob);
-    return URL.createObjectURL(wavBlob);
+    return { url: URL.createObjectURL(wavBlob), fromCache: false };
   } catch (error: any) {
     console.error("Audio generation error:", error);
     if (error.message?.includes("429") || error.message?.includes("quota")) {

@@ -87,7 +87,7 @@ describe('useGenLoop', () => {
     const script = makeScript([line]);
 
     const fakeUrl = 'data:audio/wav;base64,fake';
-    mockGenerateAudio.mockResolvedValueOnce(fakeUrl);
+    mockGenerateAudio.mockResolvedValueOnce({ url: fakeUrl, fromCache: false });
 
     const { result } = renderHook(() => useTestWrapper(script));
 
@@ -105,7 +105,7 @@ describe('useGenLoop', () => {
     const script = makeScript([line1, line2]);
 
     const fakeUrl = 'data:audio/wav;base64,fake2';
-    mockGenerateAudio.mockResolvedValue(fakeUrl);
+    mockGenerateAudio.mockResolvedValue({ url: fakeUrl, fromCache: false });
 
     const { result } = renderHook(() => useTestWrapper(script));
 
@@ -131,8 +131,8 @@ describe('useGenLoop', () => {
     const script = makeScript([line]);
 
     // Hold generateAudio unresolved
-    let resolveAudio!: (v: string) => void;
-    const held = new Promise<string>(r => { resolveAudio = r; });
+    let resolveAudio!: (v: { url: string; fromCache: boolean }) => void;
+    const held = new Promise<{ url: string; fromCache: boolean }>(r => { resolveAudio = r; });
     mockGenerateAudio.mockReturnValueOnce(held);
 
     const { result, rerender } = renderHook(
@@ -151,7 +151,7 @@ describe('useGenLoop', () => {
 
     // Now resolve the audio (after cancellation)
     await act(async () => {
-      resolveAudio('data:audio/wav;base64,late');
+      resolveAudio({ url: 'data:audio/wav;base64,late', fromCache: false });
       await vi.runAllTimersAsync();
     });
 

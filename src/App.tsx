@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useCallback, useRef, useEffect } from 'react';
+import React, { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   Upload,
@@ -31,9 +31,42 @@ import { extractTextFromPdf } from './utils/pdf';
 import { cn } from './utils/cn';
 import { GoogleGenAI, LiveServerMessage, Modality, Type } from "@google/genai";
 
+// SpeechRecognition types (not in standard TypeScript DOM lib)
+interface SpeechRecognitionEvent extends Event {
+  resultIndex: number;
+  results: SpeechRecognitionResultList;
+}
+interface SpeechRecognitionErrorEvent extends Event {
+  error: string;
+}
+interface SpeechRecognition extends EventTarget {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((event: SpeechRecognitionEvent) => void) | null;
+  onerror: ((event: SpeechRecognitionErrorEvent) => void) | null;
+  onend: (() => void) | null;
+  start(): void;
+  stop(): void;
+}
+
 // Named constants
 const MAX_INPUT_CHARS = 100000;
 const SESSION_KEY = 'easy_reader_session';
+
+function downsampleTo16k(buffer: Float32Array, inputRate: number): Float32Array {
+  if (inputRate === 16000) return buffer;
+  const ratio = inputRate / 16000;
+  const length = Math.ceil(buffer.length / ratio);
+  const out = new Float32Array(length);
+  for (let i = 0; i < length; i++) {
+    const src = i * ratio;
+    const lo = Math.floor(src);
+    const hi = Math.min(lo + 1, buffer.length - 1);
+    out[i] = buffer[lo] * (1 - (src - lo)) + buffer[hi] * (src - lo);
+  }
+  return out;
+}
 
 interface PersistedSession {
   script: Script;
@@ -62,16 +95,46 @@ export default function App() {
   const [isListening, setIsListening] = useState(false);
   const [practiceError, setPracticeError] = useState<string | null>(null);
   const [savedSession, setSavedSession] = useState<PersistedSession | null>(null);
+  const [lineDetectionMode, setLineDetectionMode] = useState<'local' | 'ai'>('local');
+  const [highlightedWordIndex, setHighlightedWordIndex] = useState(-1);
+
+  const isSpeechSupported = useMemo(
+    () => typeof window !== 'undefined' && !!((window as any).SpeechRecognition || (window as any).webkitSpeechRecognition),
+    []
+  );
+
+  useEffect(() => {
+    if (!isSpeechSupported) setLineDetectionMode('ai');
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const audioRefs = useRef<Record<string, HTMLAudioElement>>({});
   const liveSessionRef = useRef<LiveSession | null>(null);
+  const pendingMicStreamRef = useRef<MediaStream | null>(null);
   const currentLineIndexRef = useRef(-1);
   const scriptRef = useRef<Script | null>(null);
+  const recognitionRef = useRef<SpeechRecognition | null>(null);
 
   // Keep ref in sync with state
   useEffect(() => {
     currentLineIndexRef.current = currentLineIndex;
   }, [currentLineIndex]);
+
+  // Pre-request mic permission when entering practice stage with AI mode
+  useEffect(() => {
+    if (stage !== 'practice' || lineDetectionMode !== 'ai') return;
+    navigator.mediaDevices.getUserMedia({ audio: true })
+      .then(stream => { pendingMicStreamRef.current = stream; })
+      .catch(err => {
+        console.error("Microphone access failed:", err);
+        setPracticeError("Microphone access denied. Please allow microphone access and try again.");
+      });
+    return () => {
+      if (pendingMicStreamRef.current) {
+        pendingMicStreamRef.current.getTracks().forEach(t => t.stop());
+        pendingMicStreamRef.current = null;
+      }
+    };
+  }, [stage, lineDetectionMode]);
 
   // Restore session from localStorage on mount
   useEffect(() => {
@@ -311,7 +374,8 @@ export default function App() {
   const startPractice = async () => {
     setIsPracticing(true);
     setCurrentLineIndex(0);
-    
+    currentLineIndexRef.current = 0;
+
     // If first line is reader, play it
     if (script && !script.lines[0].isUser) {
       playLine(0);
@@ -329,6 +393,7 @@ export default function App() {
       audio.onended = () => {
         const nextIndex = index + 1;
         if (nextIndex < script.lines.length) {
+          currentLineIndexRef.current = nextIndex;
           setCurrentLineIndex(nextIndex);
           if (script.lines[nextIndex].isUser) {
             startListening();
@@ -355,8 +420,8 @@ export default function App() {
     }
   };
 
-  const startListening = async () => {
-    if (!script || currentLineIndex === -1) return;
+  const startAIListening = async () => {
+    if (!script || currentLineIndexRef.current === -1) return;
     setIsListening(true);
     setPracticeError(null);
 
@@ -370,7 +435,7 @@ export default function App() {
 
     const ai = new GoogleGenAI({ apiKey });
 
-    const targetLine = script.lines[currentLineIndex];
+    const targetLine = script.lines[currentLineIndexRef.current];
 
     try {
       const session = await ai.live.connect({
@@ -398,14 +463,17 @@ export default function App() {
             // Use async IIFE to handle mic setup with proper error handling
             (async () => {
               try {
-                const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-                const audioContext = new AudioContext({ sampleRate: 16000 });
+                const stream = pendingMicStreamRef.current
+                  ?? await navigator.mediaDevices.getUserMedia({ audio: true });
+                pendingMicStreamRef.current = null; // consumed
+                const audioContext = new AudioContext(); // native rate; downsample before sending
                 const source = audioContext.createMediaStreamSource(stream);
                 // TODO: Replace createScriptProcessor (deprecated) with AudioWorkletNode
                 const processor = audioContext.createScriptProcessor(4096, 1, 1);
 
                 processor.onaudioprocess = (e) => {
-                  const inputData = e.inputBuffer.getChannelData(0);
+                  const raw = e.inputBuffer.getChannelData(0);
+                  const inputData = downsampleTo16k(raw, audioContext.sampleRate);
                   // Convert to PCM16
                   const pcm16 = new Int16Array(inputData.length);
                   for (let i = 0; i < inputData.length; i++) {
@@ -426,9 +494,9 @@ export default function App() {
             })();
           },
           onmessage: async (message: LiveServerMessage) => {
-            if (message.serverContent?.modelTurn?.parts) {
-              for (const part of message.serverContent.modelTurn.parts) {
-                if (part.functionCall?.name === 'line_completed') {
+            if (message.toolCall?.functionCalls) {
+              for (const fc of message.toolCall.functionCalls) {
+                if (fc.name === 'line_completed') {
                   handleLineCompleted();
                 }
               }
@@ -450,6 +518,7 @@ export default function App() {
     // Use currentLineIndexRef to get the latest value and avoid stale closure
     const nextIndex = currentLineIndexRef.current + 1;
     if (nextIndex < script.lines.length) {
+      currentLineIndexRef.current = nextIndex;
       setCurrentLineIndex(nextIndex);
       if (!script.lines[nextIndex].isUser) {
         playLine(nextIndex);
@@ -462,8 +531,18 @@ export default function App() {
     }
   }, [script]);
 
+  const stopLocalListening = () => {
+    if (recognitionRef.current) {
+      recognitionRef.current.onend = null;
+      recognitionRef.current.stop();
+      recognitionRef.current = null;
+    }
+    setHighlightedWordIndex(-1);
+  };
+
   const stopListening = () => {
     setIsListening(false);
+    stopLocalListening();
     if (liveSessionRef.current) {
       const { session, audioContext, stream, processor } = liveSessionRef.current;
       session.close();
@@ -471,6 +550,107 @@ export default function App() {
       processor.disconnect();
       audioContext.close();
       liveSessionRef.current = null;
+    }
+    if (pendingMicStreamRef.current) {
+      pendingMicStreamRef.current.getTracks().forEach(t => t.stop());
+      pendingMicStreamRef.current = null;
+    }
+  };
+
+  const startLocalListening = () => {
+    const SpeechRecognitionImpl =
+      (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SpeechRecognitionImpl) {
+      setPracticeError("Speech recognition is not supported in this browser. Switch to AI mode.");
+      return;
+    }
+    if (!script) return;
+    const line = script.lines[currentLineIndexRef.current];
+    if (!line) return;
+
+    const words = line.text.split(/\s+/).filter(Boolean);
+    const recognition = new SpeechRecognitionImpl() as SpeechRecognition;
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.lang = 'en-US';
+    recognitionRef.current = recognition;
+
+    setIsListening(true);
+    setHighlightedWordIndex(-1);
+    setPracticeError(null);
+
+    recognition.onresult = (event: SpeechRecognitionEvent) => {
+      let transcript = '';
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        transcript += event.results[i][0].transcript;
+      }
+
+      // Fuzzy word matching: count how many words from the target line appear in order
+      const transcriptWords = transcript.toLowerCase().split(/\s+/).filter(Boolean);
+      let matchedCount = 0;
+      let transcriptIdx = 0;
+
+      for (let i = 0; i < words.length && transcriptIdx < transcriptWords.length; i++) {
+        const lineWord = words[i].toLowerCase().replace(/[^a-z0-9]/g, '');
+        for (let j = transcriptIdx; j < transcriptWords.length; j++) {
+          const tWord = transcriptWords[j].replace(/[^a-z0-9]/g, '');
+          if (tWord === lineWord || tWord.startsWith(lineWord) || lineWord.startsWith(tWord)) {
+            matchedCount = i + 1;
+            transcriptIdx = j + 1;
+            break;
+          }
+        }
+      }
+
+      setHighlightedWordIndex(matchedCount - 1);
+
+      // Advance when 80%+ of words are matched
+      if (words.length > 0 && matchedCount / words.length >= 0.8) {
+        handleLineCompleted();
+      }
+    };
+
+    recognition.onerror = (event: SpeechRecognitionErrorEvent) => {
+      console.error("Speech recognition error:", event.error);
+      if (event.error !== 'no-speech') {
+        setPracticeError(`Speech recognition error: ${event.error}`);
+        setIsListening(false);
+      }
+    };
+
+    recognition.onend = () => {
+      // Restart automatically if still active (recognition stops on silence)
+      if (recognitionRef.current) {
+        try { recognitionRef.current.start(); } catch { /* already stopped */ }
+      }
+    };
+
+    recognition.start();
+  };
+
+  const startListening = () => {
+    if (lineDetectionMode === 'local') {
+      startLocalListening();
+    } else {
+      startAIListening();
+    }
+  };
+
+  const jumpToLine = (index: number) => {
+    stopListening();
+    Object.values(audioRefs.current).forEach(audio => {
+      audio.pause();
+      audio.currentTime = 0;
+    });
+    currentLineIndexRef.current = index;
+    setCurrentLineIndex(index);
+    setIsPracticing(true);
+    if (script) {
+      if (!script.lines[index].isUser) {
+        playLine(index);
+      } else {
+        startListening();
+      }
     }
   };
 
@@ -499,7 +679,7 @@ export default function App() {
         <span className="text-[10px] font-black uppercase tracking-widest text-zinc-400">Cheaper ← → Upgrade</span>
       </div>
       
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
+      <div className="grid grid-cols-1 md:grid-cols-4 gap-8">
         {/* Gemini Usage */}
         <div className="space-y-3">
           <label className="text-xs font-black uppercase tracking-widest text-zinc-400">Gemini Usage</label>
@@ -576,6 +756,45 @@ export default function App() {
             </button>
           </div>
           <p className="text-[10px] text-zinc-400 leading-tight">Tone extraction identifies pauses and emotional cues.</p>
+        </div>
+
+        {/* Line Detection */}
+        <div className="space-y-3">
+          <label className="text-xs font-black uppercase tracking-widest text-zinc-400">Line Detection</label>
+          <div className="flex bg-zinc-100 p-1 rounded-2xl">
+            <div className="flex-1 relative group">
+              <button
+                onClick={() => setLineDetectionMode('local')}
+                disabled={!isSpeechSupported}
+                className={cn(
+                  "w-full py-2 px-4 rounded-xl text-sm font-bold transition-all",
+                  lineDetectionMode === 'local'
+                    ? "bg-white text-zinc-900 shadow-sm"
+                    : isSpeechSupported
+                    ? "text-zinc-500 hover:text-zinc-700"
+                    : "text-zinc-300 cursor-not-allowed"
+                )}
+              >
+                Local
+              </button>
+              {!isSpeechSupported && (
+                <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 px-3 py-1.5 bg-zinc-900 text-white text-[10px] font-medium rounded-lg whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none z-10">
+                  Try Chrome for speech recognition
+                  <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-zinc-900" />
+                </div>
+              )}
+            </div>
+            <button
+              onClick={() => setLineDetectionMode('ai')}
+              className={cn(
+                "flex-1 py-2 px-4 rounded-xl text-sm font-bold transition-all",
+                lineDetectionMode === 'ai' ? "bg-zinc-900 text-white shadow-sm" : "text-zinc-500 hover:text-zinc-700"
+              )}
+            >
+              AI
+            </button>
+          </div>
+          <p className="text-[10px] text-zinc-400 leading-tight">Local uses browser speech recognition (free, fast). AI uses Gemini Live (more robust).</p>
         </div>
       </div>
     </div>
@@ -1046,7 +1265,7 @@ export default function App() {
           <h2 className="text-xl font-bold text-zinc-900">{script?.title}</h2>
         </div>
         <div className="flex items-center gap-2">
-          <button 
+          <button
             onClick={handleLineCompleted}
             disabled={!isListening}
             className="p-3 bg-white border border-zinc-200 rounded-2xl hover:bg-zinc-50 text-zinc-600 disabled:opacity-30"
@@ -1054,11 +1273,19 @@ export default function App() {
           >
             <ChevronRight className="w-5 h-5" />
           </button>
+          {isPracticing && (
+            <button
+              onClick={() => jumpToLine(0)}
+              className="p-3 bg-white border border-zinc-200 rounded-2xl hover:bg-zinc-50 text-zinc-600"
+              title="Restart"
+            >
+              <RotateCcw className="w-5 h-5" />
+            </button>
+          )}
           <button
             onClick={reset}
             className="flex items-center gap-2 px-4 py-3 bg-white border border-zinc-200 rounded-2xl hover:bg-zinc-50 text-zinc-600 text-sm font-medium"
           >
-            <RotateCcw className="w-4 h-4" />
             New Script
           </button>
           {!isPracticing ? (
@@ -1108,19 +1335,23 @@ export default function App() {
             const isActive = i === currentLineIndex;
             const isPast = i < currentLineIndex && currentLineIndex !== -1;
             
+            const lineWords = line.text.split(/\s+/).filter(Boolean);
+            const showWordHighlight = isActive && line.isUser && lineDetectionMode === 'local' && isListening;
+
             return (
-              <motion.div 
+              <motion.div
                 key={line.id}
                 initial={false}
-                animate={{ 
+                animate={{
                   opacity: isActive ? 1 : isPast ? 0.3 : 0.1,
                   scale: isActive ? 1 : 0.98,
                   x: isActive ? 0 : -10
                 }}
                 className={cn(
-                  "flex gap-8 transition-all duration-500",
+                  "flex gap-8 transition-all duration-500 cursor-pointer",
                   isActive && "relative"
                 )}
+                onClick={() => jumpToLine(i)}
               >
                 <div className="w-32 shrink-0">
                   <span className={cn(
@@ -1143,10 +1374,23 @@ export default function App() {
                         </span>
                       ))}
                     </div>
-                    
-                    <div className="markdown-body">
-                      <Markdown>{line.text}</Markdown>
-                    </div>
+
+                    {showWordHighlight ? (
+                      <div>
+                        {lineWords.map((word, wi) => (
+                          <span
+                            key={wi}
+                            className={wi <= highlightedWordIndex ? "text-zinc-900" : "text-zinc-300"}
+                          >
+                            {word}{' '}
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="markdown-body">
+                        <Markdown>{line.text}</Markdown>
+                      </div>
+                    )}
 
                     <div className="flex flex-wrap gap-2">
                       {line.annotations.filter(a => a.position !== 'before').map(ann => (

@@ -58,6 +58,7 @@ export function useGenLoop(params: UseGenLoopParams): { isProcessing: boolean; c
     }
 
     let cancelled = false;
+    const abortController = new AbortController();
 
     const processNext = async () => {
       console.log('[GenLoop] Processing next batch/line...', { isPro, readerLinesCount: readerLines.length });
@@ -81,7 +82,7 @@ export function useGenLoop(params: UseGenLoopParams): { isProcessing: boolean; c
           await Promise.all(
             batch.map(async (line: ScriptLine) => {
               try {
-                const audioUrl = await generateAudio(line.text, line.annotations, true, ttsProvider, isAdvancedParsing);
+                const { url: audioUrl } = await generateAudio(line.text, line.annotations, true, ttsProvider, isAdvancedParsing, abortController.signal);
                 if (cancelled) return;
 
                 audioRefs.current[line.id] = new Audio(audioUrl);
@@ -129,7 +130,7 @@ export function useGenLoop(params: UseGenLoopParams): { isProcessing: boolean; c
           );
 
           try {
-            const audioUrl = await generateAudio(line.text, line.annotations, isPro, ttsProvider, isAdvancedParsing);
+            const { url: audioUrl, fromCache } = await generateAudio(line.text, line.annotations, isPro, ttsProvider, isAdvancedParsing, abortController.signal);
             if (cancelled) return;
 
             audioRefs.current[line.id] = new Audio(audioUrl);
@@ -145,8 +146,15 @@ export function useGenLoop(params: UseGenLoopParams): { isProcessing: boolean; c
             );
             if (!cancelled) setConsecutiveErrors(0);
 
-            console.log('[GenLoop] Free Line Success. Waiting 5s...');
-            await new Promise(resolve => setTimeout(resolve, PARSE_DELAY_MS));
+            if (!fromCache) {
+              console.log('[GenLoop] Free Line Success. Waiting 5s...');
+              await new Promise<void>((resolve, reject) => {
+                const id = setTimeout(resolve, PARSE_DELAY_MS);
+                abortController.signal.addEventListener('abort', () => { clearTimeout(id); reject(new Error('Canceled')); }, { once: true });
+              });
+            } else {
+              console.log('[GenLoop] Free Line Success (cache hit). Skipping delay.');
+            }
           } catch (err: any) {
             if (cancelled) return;
 
@@ -200,6 +208,7 @@ export function useGenLoop(params: UseGenLoopParams): { isProcessing: boolean; c
 
     return () => {
       cancelled = true;
+      abortController.abort();
       setIsProcessing(false);
     };
   }, [stage, genStatus, isPro, genLoopTick]); // eslint-disable-line react-hooks/exhaustive-deps
