@@ -37,6 +37,7 @@ function useTestWrapper(initialScript: Script | null) {
     setWaitTimeRemaining,
     isPro: false,
     ttsProvider: 'chirp',
+    isAdvancedParsing: false,
     scriptRef,
     setScript,
     audioRefs,
@@ -62,6 +63,7 @@ function useTestWrapperExternalStatus(
     setWaitTimeRemaining: vi.fn(),
     isPro: false,
     ttsProvider: 'chirp',
+    isAdvancedParsing: false,
     scriptRef,
     setScript,
     audioRefs,
@@ -136,7 +138,7 @@ describe('useGenLoop', () => {
     const { result, rerender } = renderHook(
       ({ genStatus }: { genStatus: 'running' | 'paused' }) =>
         useTestWrapperExternalStatus(script, genStatus),
-      { initialProps: { genStatus: 'running' as const } }
+      { initialProps: { genStatus: 'running' as 'running' | 'paused' } }
     );
 
     // Effect started; generateAudio is in-flight
@@ -145,7 +147,7 @@ describe('useGenLoop', () => {
     expect(result.current.script?.lines[0].audioStatus).toBe('generating');
 
     // Pause — triggers effect cleanup (cancelled = true)
-    rerender({ genStatus: 'paused' });
+    rerender({ genStatus: 'paused' as const });
 
     // Now resolve the audio (after cancellation)
     await act(async () => {

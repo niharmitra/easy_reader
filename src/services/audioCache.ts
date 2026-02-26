@@ -28,8 +28,8 @@ class AudioCache {
   async buildCacheKey(
     text: string,
     annotations: ScriptAnnotation[],
-    isPro: boolean,
-    ttsProvider: 'gemini' | 'chirp'
+    ttsProvider: 'gemini' | 'chirp',
+    isAdvancedParsing: boolean
   ): Promise<string> {
     const cleanAnnotations = annotations.map(({ type, value, position }) => ({
       type,
@@ -40,8 +40,8 @@ class AudioCache {
     const input = JSON.stringify({
       text,
       annotations: cleanAnnotations,
-      isPro,
       ttsProvider,
+      isAdvancedParsing,
     });
 
     const encoder = new TextEncoder();

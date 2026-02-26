@@ -33,6 +33,17 @@ import { GoogleGenAI, LiveServerMessage, Modality, Type } from "@google/genai";
 
 // Named constants
 const MAX_INPUT_CHARS = 100000;
+const SESSION_KEY = 'easy_reader_session';
+
+interface PersistedSession {
+  script: Script;
+  originalScript: Script;
+  userRole: string;
+  isPro: boolean;
+  ttsProvider: 'gemini' | 'chirp';
+  isAdvancedParsing: boolean;
+  savedAt: number;
+}
 
 export default function App() {
   const [stage, setStage] = useState<AppStage>('input');
@@ -50,6 +61,7 @@ export default function App() {
   const [isPracticing, setIsPracticing] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [practiceError, setPracticeError] = useState<string | null>(null);
+  const [savedSession, setSavedSession] = useState<PersistedSession | null>(null);
 
   const audioRefs = useRef<Record<string, HTMLAudioElement>>({});
   const liveSessionRef = useRef<LiveSession | null>(null);
@@ -60,6 +72,42 @@ export default function App() {
   useEffect(() => {
     currentLineIndexRef.current = currentLineIndex;
   }, [currentLineIndex]);
+
+  // Restore session from localStorage on mount
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(SESSION_KEY);
+      if (raw) {
+        const session = JSON.parse(raw) as PersistedSession;
+        setSavedSession(session);
+      }
+    } catch {
+      localStorage.removeItem(SESSION_KEY);
+    }
+  }, []);
+
+  // Save session to localStorage when in generating or practice stage
+  useEffect(() => {
+    if ((stage === 'generating' || stage === 'practice') && script && userRole && originalScript) {
+      try {
+        const session: PersistedSession = {
+          script: {
+            ...script,
+            lines: script.lines.map(l => ({ ...l, audioUrl: undefined })),
+          },
+          originalScript,
+          userRole,
+          isPro,
+          ttsProvider,
+          isAdvancedParsing,
+          savedAt: Date.now(),
+        };
+        localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+      } catch {
+        // localStorage might be full or unavailable
+      }
+    }
+  }, [stage, script, userRole, isPro, ttsProvider, isAdvancedParsing, originalScript]);
 
   // --- Helpers ---
 
@@ -220,6 +268,7 @@ export default function App() {
     setWaitTimeRemaining,
     isPro,
     ttsProvider,
+    isAdvancedParsing,
     scriptRef,
     setScript,
     audioRefs,
@@ -434,6 +483,8 @@ export default function App() {
     setIsPracticing(false);
     setPracticeError(null);
     stopListening();
+    localStorage.removeItem(SESSION_KEY);
+    setSavedSession(null);
   };
 
   // --- Render Helpers ---
@@ -498,7 +549,7 @@ export default function App() {
               Gemini
             </button>
           </div>
-          <p className="text-[10px] text-zinc-400 leading-tight">Chirp is standard. Gemini TTS is high-fidelity.</p>
+          <p className="text-[10px] text-zinc-400 leading-tight">Chirp uses Google Cloud Chirp 3 HD TTS. Gemini TTS is integrated and high-fidelity.</p>
         </div>
 
         {/* Script Parsing */}
@@ -540,6 +591,52 @@ export default function App() {
           The professional script reader for actors.
         </p>
       </div>
+
+      {savedSession && (
+        <div className="bg-amber-50 border border-amber-200 rounded-3xl p-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+          <div>
+            <p className="font-bold text-amber-900">Resume previous session?</p>
+            <p className="text-sm text-amber-700 mt-1">
+              {savedSession.script.title} — {savedSession.script.lines.length} lines — playing {savedSession.userRole}
+            </p>
+          </div>
+          <div className="flex gap-3 shrink-0">
+            <button
+              onClick={() => {
+                localStorage.removeItem(SESSION_KEY);
+                setSavedSession(null);
+              }}
+              className="px-4 py-2 border border-amber-300 text-amber-700 rounded-xl font-medium hover:bg-amber-100 transition-colors"
+            >
+              Start Fresh
+            </button>
+            <button
+              onClick={() => {
+                const { script: s, originalScript: os, userRole: r, isPro: pro, ttsProvider: tts, isAdvancedParsing: adv } = savedSession;
+                const restoredScript: Script = {
+                  ...s,
+                  lines: s.lines.map(l => ({
+                    ...l,
+                    audioStatus: l.audioStatus === 'removed' ? 'removed' : 'pending',
+                  })),
+                };
+                setScript(restoredScript);
+                setOriginalScript(os);
+                setUserRole(r);
+                setIsPro(pro);
+                setTtsProvider(tts);
+                setIsAdvancedParsing(adv);
+                setStage('generating');
+                setGenStatus('running');
+                setSavedSession(null);
+              }}
+              className="px-4 py-2 bg-amber-600 text-white rounded-xl font-medium hover:bg-amber-700 transition-colors"
+            >
+              Resume
+            </button>
+          </div>
+        </div>
+      )}
 
       {renderSettings()}
 
@@ -833,6 +930,13 @@ export default function App() {
           </div>
 
           <div className="flex gap-3">
+            <button
+              onClick={reset}
+              className="flex items-center gap-2 px-4 py-3 bg-white border border-zinc-200 rounded-2xl hover:bg-zinc-50 text-zinc-600 text-sm font-medium"
+            >
+              <RotateCcw className="w-4 h-4" />
+              New Script
+            </button>
             {isDone ? (
               <button
                 onClick={() => setStage('practice')}
@@ -843,14 +947,14 @@ export default function App() {
             ) : (
               <>
                 {isRunning || isWaiting ? (
-                  <button 
+                  <button
                     onClick={() => setGenStatus('paused')}
                     className="bg-white border border-zinc-200 text-zinc-600 px-6 py-3 rounded-2xl font-medium hover:bg-zinc-50 flex items-center gap-2"
                   >
                     Pause
                   </button>
                 ) : (
-                  <button 
+                  <button
                     onClick={() => setGenStatus('running')}
                     className="bg-zinc-900 text-white px-8 py-3 rounded-2xl font-medium hover:bg-zinc-800 flex items-center gap-2"
                   >
@@ -950,11 +1054,12 @@ export default function App() {
           >
             <ChevronRight className="w-5 h-5" />
           </button>
-          <button 
+          <button
             onClick={reset}
-            className="p-3 bg-white border border-zinc-200 rounded-2xl hover:bg-zinc-50 text-zinc-600"
+            className="flex items-center gap-2 px-4 py-3 bg-white border border-zinc-200 rounded-2xl hover:bg-zinc-50 text-zinc-600 text-sm font-medium"
           >
-            <RotateCcw className="w-5 h-5" />
+            <RotateCcw className="w-4 h-4" />
+            New Script
           </button>
           {!isPracticing ? (
             <button 

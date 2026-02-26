@@ -262,51 +262,109 @@ async function fetchAudioWithRetry(prompt: string, isPro: boolean, retries: numb
   throw new Error("Failed to generate audio after multiple attempts due to rate limits.");
 }
 
+async function fetchChirpAudio(text: string, retries: number = 3): Promise<string> {
+  for (let i = 0; i < retries; i++) {
+    try {
+      console.log(`[Chirp TTS] Requesting audio (Attempt ${i + 1}/${retries})`);
+
+      const response = await fetch(
+        `https://texttospeech.googleapis.com/v1/text:synthesize?key=${process.env.CHIRP_API_KEY}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            input: { text },
+            voice: { languageCode: 'en-US', name: 'en-US-Chirp3-HD-Achernar' },
+            audioConfig: { audioEncoding: 'LINEAR16', sampleRateHertz: 24000 },
+          }),
+        }
+      );
+
+      if (response.status === 429 && i < retries - 1) {
+        const delay = Math.pow(2, i) * 1000;
+        console.warn(`[Chirp TTS] Rate limited, retrying in ${delay}ms...`);
+        await new Promise(resolve => setTimeout(resolve, delay));
+        continue;
+      }
+
+      if (!response.ok) {
+        throw new Error(`Chirp TTS API error: ${response.status} ${response.statusText}`);
+      }
+
+      const data = await response.json();
+      if (!data.audioContent) {
+        throw new Error('No audioContent in Chirp TTS response');
+      }
+
+      console.log(`[Chirp TTS] Success (Attempt ${i + 1})`);
+      return data.audioContent as string;
+    } catch (error: any) {
+      if (i === retries - 1) throw error;
+      console.warn(`[Chirp TTS] Error on attempt ${i + 1}:`, error.message);
+    }
+  }
+  throw new Error('Failed to generate audio via Chirp TTS after multiple attempts.');
+}
+
 export async function generateAudio(
   text: string,
   annotations: ScriptAnnotation[],
   isPro: boolean = false,
-  ttsProvider: 'gemini' | 'chirp' = 'chirp'
+  ttsProvider: 'gemini' | 'chirp' = 'chirp',
+  isAdvancedParsing: boolean = false
 ): Promise<string> {
   // Strip markdown for TTS
   const cleanText = text.replace(/[*_~`]/g, '').trim();
 
-  let prompt: string;
-
-  if (!isPro && ttsProvider === 'chirp') {
-    // CHIRP MODE (Cheaper/Default): Minimal prompt
-    prompt = 'say in a neutral, flat, monotone delivery: "' + cleanText + '"';
-  } else {
-    // GEMINI or PRO MODE: Detailed guidance
-    const pauseText = annotations
-      .filter(a => a.type === 'pause')
-      .map(a => `[Pause for ${a.value}]`)
-      .join(' ');
-    
-    const toneText = annotations
-      .filter(a => a.type === 'tone')
-      .map(a => `[Tone: ${a.value}]`)
-      .join(' ');
-
-    const instructions = [
-      ttsProvider === 'gemini' ? "Say in a high-fidelity, natural voice." : "Say in a monotone, non-dramatic, clear voice.",
-      toneText ? `Apply this subtle tone: ${toneText}.` : "",
-      pauseText ? `Incorporate these pauses: ${pauseText}.` : "",
-      `Text to speak: ${cleanText}`
-    ].filter(Boolean).join(" ");
-
-    prompt = instructions;
-  }
-
-  // Cache key uses cleanText (after markdown strip) — same as TTS prompt input
+  // Cache key uses cleanText (after markdown strip)
   // Annotations: exclude id field (UUID, non-deterministic across re-parses)
-  const cacheKey = await audioCache.buildCacheKey(cleanText, annotations, isPro, ttsProvider);
+  const cacheKey = await audioCache.buildCacheKey(cleanText, annotations, ttsProvider, isAdvancedParsing);
 
   try {
     const cached = await audioCache.get(cacheKey);
-    if (cached) return cached;
+    if (cached) {
+      console.log(`[generateAudio] Cache hit for "${cleanText.substring(0, 40)}..." — skipping API call`);
+      return cached;
+    }
+    console.log(`[generateAudio] Cache miss for "${cleanText.substring(0, 40)}..." — calling ${ttsProvider} API`);
 
-    const base64Audio = await fetchAudioWithRetry(prompt, isPro, 5);
+    let base64Audio: string;
+
+    if (ttsProvider === 'chirp') {
+      // Google Cloud Chirp 3 HD TTS
+      base64Audio = await fetchChirpAudio(cleanText);
+    } else {
+      // Gemini TTS path
+      const useAdvanced = isPro && isAdvancedParsing;
+      let prompt: string;
+
+      if (useAdvanced) {
+        // Advanced: tone + pause annotations
+        const pauseText = annotations
+          .filter(a => a.type === 'pause')
+          .map(a => `[Pause for ${a.value}]`)
+          .join(' ');
+
+        const toneText = annotations
+          .filter(a => a.type === 'tone')
+          .map(a => `[Tone: ${a.value}]`)
+          .join(' ');
+
+        prompt = [
+          "Say in a high-fidelity, natural voice.",
+          toneText ? `Apply this subtle tone: ${toneText}.` : "",
+          pauseText ? `Incorporate these pauses: ${pauseText}.` : "",
+          `Text to speak: ${cleanText}`
+        ].filter(Boolean).join(" ");
+      } else {
+        // Minimal prompt: neutral delivery
+        prompt = 'say in a neutral, flat, monotone delivery: "' + cleanText + '"';
+      }
+
+      console.log(`[Gemini TTS] Using ${useAdvanced ? 'advanced' : 'minimal'} prompt`);
+      base64Audio = await fetchAudioWithRetry(prompt, isPro, 5);
+    }
+
     const wavBlob = buildWavBlob(base64Audio, 24000);
     await audioCache.set(cacheKey, wavBlob);
     return URL.createObjectURL(wavBlob);

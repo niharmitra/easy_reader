@@ -12,6 +12,7 @@ export interface UseGenLoopParams {
   setWaitTimeRemaining: (n: number) => void;
   isPro: boolean;
   ttsProvider: 'gemini' | 'chirp';
+  isAdvancedParsing: boolean;
   scriptRef: React.MutableRefObject<Script | null>;
   setScript: React.Dispatch<React.SetStateAction<Script | null>>;
   audioRefs: React.MutableRefObject<Record<string, HTMLAudioElement>>;
@@ -25,6 +26,7 @@ export function useGenLoop(params: UseGenLoopParams): { isProcessing: boolean; c
     setWaitTimeRemaining,
     isPro,
     ttsProvider,
+    isAdvancedParsing,
     scriptRef,
     setScript,
     audioRefs,
@@ -79,7 +81,7 @@ export function useGenLoop(params: UseGenLoopParams): { isProcessing: boolean; c
           await Promise.all(
             batch.map(async (line: ScriptLine) => {
               try {
-                const audioUrl = await generateAudio(line.text, line.annotations, true, ttsProvider);
+                const audioUrl = await generateAudio(line.text, line.annotations, true, ttsProvider, isAdvancedParsing);
                 if (cancelled) return;
 
                 audioRefs.current[line.id] = new Audio(audioUrl);
@@ -127,7 +129,7 @@ export function useGenLoop(params: UseGenLoopParams): { isProcessing: boolean; c
           );
 
           try {
-            const audioUrl = await generateAudio(line.text, line.annotations, isPro, ttsProvider);
+            const audioUrl = await generateAudio(line.text, line.annotations, isPro, ttsProvider, isAdvancedParsing);
             if (cancelled) return;
 
             audioRefs.current[line.id] = new Audio(audioUrl);
