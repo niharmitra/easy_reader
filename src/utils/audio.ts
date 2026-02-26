@@ -1,4 +1,4 @@
-export function addWavHeader(base64Pcm: string, sampleRate: number = 24000): string {
+export function buildWavBlob(base64Pcm: string, sampleRate: number = 24000): Blob {
   const pcmData = Uint8Array.from(atob(base64Pcm), c => c.charCodeAt(0));
   const numChannels = 1;
   const bitsPerSample = 16;
@@ -55,6 +55,9 @@ export function addWavHeader(base64Pcm: string, sampleRate: number = 24000): str
   combined.set(headerArray);
   combined.set(pcmData, headerSize);
 
-  const blob = new Blob([combined], { type: 'audio/wav' });
-  return URL.createObjectURL(blob);
+  return new Blob([combined], { type: 'audio/wav' });
+}
+
+export function addWavHeader(base64Pcm: string, sampleRate: number = 24000): string {
+  return URL.createObjectURL(buildWavBlob(base64Pcm, sampleRate));
 }

@@ -298,9 +298,18 @@ export async function generateAudio(
     prompt = instructions;
   }
 
+  // Cache key uses cleanText (after markdown strip) — same as TTS prompt input
+  // Annotations: exclude id field (UUID, non-deterministic across re-parses)
+  const cacheKey = await audioCache.buildCacheKey(cleanText, annotations, isPro, ttsProvider);
+
   try {
+    const cached = await audioCache.get(cacheKey);
+    if (cached) return cached;
+
     const base64Audio = await fetchAudioWithRetry(prompt, isPro, 5);
-    return addWavHeader(base64Audio, 24000);
+    const wavBlob = buildWavBlob(base64Audio, 24000);
+    await audioCache.set(cacheKey, wavBlob);
+    return URL.createObjectURL(wavBlob);
   } catch (error: any) {
     console.error("Audio generation error:", error);
     if (error.message?.includes("429") || error.message?.includes("quota")) {
