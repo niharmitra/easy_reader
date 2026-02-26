@@ -17,7 +17,6 @@ import {
   Loader2,
   RotateCcw,
   Volume2,
-  X,
   Download,
   AlertCircle
 } from 'lucide-react';
@@ -26,15 +25,14 @@ import { useDropzone } from 'react-dropzone';
 import Markdown from 'react-markdown';
 
 import { AppStage, Script, ScriptLine, ScriptAnnotation, LiveSession } from './types';
-import { parseScript, generateAudio } from './services/gemini';
+import { parseScript } from './services/gemini';
+import { useGenLoop } from './hooks/useGenLoop';
 import { extractTextFromPdf } from './utils/pdf';
 import { cn } from './utils/cn';
 import { GoogleGenAI, LiveServerMessage, Modality, Type } from "@google/genai";
 
 // Named constants
 const MAX_INPUT_CHARS = 100000;
-const PARSE_DELAY_MS = 5000;
-const RATE_LIMIT_WAIT_SECONDS = 60;
 
 export default function App() {
   const [stage, setStage] = useState<AppStage>('input');
@@ -47,17 +45,16 @@ export default function App() {
   const [ttsProvider, setTtsProvider] = useState<'gemini' | 'chirp'>('chirp');
   const [genStatus, setGenStatus] = useState<'idle' | 'running' | 'paused' | 'waiting' | 'error'>('idle');
   const [waitTimeRemaining, setWaitTimeRemaining] = useState(0);
-  const [consecutiveErrors, setConsecutiveErrors] = useState(0);
   const [genProgress, setGenProgress] = useState(0);
   const [currentLineIndex, setCurrentLineIndex] = useState(-1);
   const [isPracticing, setIsPracticing] = useState(false);
   const [isListening, setIsListening] = useState(false);
-  const [isProcessing, setIsProcessing] = useState(false);
   const [practiceError, setPracticeError] = useState<string | null>(null);
 
   const audioRefs = useRef<Record<string, HTMLAudioElement>>({});
   const liveSessionRef = useRef<LiveSession | null>(null);
   const currentLineIndexRef = useRef(-1);
+  const scriptRef = useRef<Script | null>(null);
 
   // Keep ref in sync with state
   useEffect(() => {
@@ -211,123 +208,22 @@ export default function App() {
     setScript({ ...script, lines: updatedLines });
     setStage('generating');
     setGenStatus('running');
-    setConsecutiveErrors(0);
   };
 
-  // Effect to handle the generation loop
-  useEffect(() => {
-    if (stage !== 'generating' || genStatus !== 'running' || !script || isProcessing) return;
+  // Keep scriptRef in sync so the genLoop can read latest script without being in deps
+  scriptRef.current = script;
 
-    const readerLines = script.lines.filter(l => !l.isUser && (l.audioStatus === 'pending' || l.audioStatus === 'error'));
-    if (readerLines.length === 0) {
-      const allDone = script.lines.every(l => l.isUser || l.audioStatus === 'completed' || l.audioStatus === 'removed');
-      if (allDone) {
-        setGenStatus('idle');
-      }
-      return;
-    }
-
-    let isMounted = true;
-    setIsProcessing(true);
-
-    const processNext = async () => {
-      console.log("[GenLoop] Processing next batch/line...", { isPro, readerLinesCount: readerLines.length });
-      try {
-        if (isPro) {
-          // PRO MODE: Parallel batching
-          const batch = readerLines.slice(0, 3);
-          console.log("[GenLoop] Pro Batch:", batch.map(b => b.id));
-          
-          setScript(prev => prev ? {
-            ...prev,
-            lines: prev.lines.map(l => batch.find(b => b.id === l.id) ? { ...l, audioStatus: 'generating' } : l)
-          } : null);
-
-          await Promise.all(batch.map(async (line) => {
-            try {
-              const audioUrl = await generateAudio(line.text, line.annotations, true, ttsProvider);
-              if (!isMounted) return;
-              
-              audioRefs.current[line.id] = new Audio(audioUrl);
-              setScript(prev => prev ? {
-                ...prev,
-                lines: prev.lines.map(l => l.id === line.id ? { ...l, audioUrl, audioStatus: 'completed' } : l)
-              } : null);
-            } catch (err) {
-              if (!isMounted) return;
-              setScript(prev => prev ? {
-                ...prev,
-                lines: prev.lines.map(l => l.id === line.id ? { ...l, audioStatus: 'error' } : l)
-              } : null);
-              throw err;
-            }
-          }));
-          setConsecutiveErrors(0);
-        } else {
-          // FREE MODE: Strictly Sequential
-          const line = readerLines[0];
-          console.log("[GenLoop] Free Line:", line.id);
-          
-          setScript(prev => prev ? {
-            ...prev,
-            lines: prev.lines.map(l => l.id === line.id ? { ...l, audioStatus: 'generating' } : l)
-          } : null);
-
-          try {
-            const audioUrl = await generateAudio(line.text, line.annotations, isPro, ttsProvider);
-            if (!isMounted) return;
-
-            audioRefs.current[line.id] = new Audio(audioUrl);
-            setScript(prev => prev ? {
-              ...prev,
-              lines: prev.lines.map(l => l.id === line.id ? { ...l, audioUrl, audioStatus: 'completed' } : l)
-            } : null);
-            setConsecutiveErrors(0);
-            
-            console.log("[GenLoop] Free Line Success. Waiting 5s...");
-            await new Promise(resolve => setTimeout(resolve, PARSE_DELAY_MS));
-          } catch (err: any) {
-            if (!isMounted) return;
-            
-            const isRateLimit = err.message?.includes("429") || 
-                               err.message?.includes("quota") || 
-                               err.message?.includes("Rate limit exceeded");
-            console.warn("[GenLoop] Free Line Error:", { isRateLimit, message: err.message });
-            
-            setScript(prev => prev ? {
-              ...prev,
-              lines: prev.lines.map(l => l.id === line.id ? { ...l, audioStatus: 'error' } : l)
-            } : null);
-
-            if (isRateLimit) {
-              setConsecutiveErrors(prev => prev + 1);
-              setGenStatus('waiting');
-              setWaitTimeRemaining(RATE_LIMIT_WAIT_SECONDS);
-            } else {
-              setConsecutiveErrors(0);
-              setGenStatus('paused');
-            }
-          }
-        }
-      } catch (err) {
-        console.error("[GenLoop] Error:", err);
-        if (isMounted) setGenStatus('paused');
-      } finally {
-        console.log("[GenLoop] Iteration finished.");
-        if (isMounted) setIsProcessing(false);
-      }
-    };
-
-    processNext().catch(err => {
-      console.error("Fatal generation loop error:", err);
-      if (isMounted) {
-        setGenStatus('paused');
-        setIsProcessing(false);
-      }
-    });
-
-    return () => { isMounted = false; };
-  }, [stage, genStatus, script, isPro, consecutiveErrors, isProcessing]);
+  const { isProcessing, consecutiveErrors } = useGenLoop({
+    stage,
+    genStatus,
+    setGenStatus,
+    setWaitTimeRemaining,
+    isPro,
+    ttsProvider,
+    scriptRef,
+    setScript,
+    audioRefs,
+  });
 
   // Effect to reset 'generating' status when paused or waiting
   useEffect(() => {
@@ -336,7 +232,6 @@ export default function App() {
         ...prev,
         lines: prev.lines.map(l => l.audioStatus === 'generating' ? { ...l, audioStatus: 'pending' } : l)
       } : null);
-      setIsProcessing(false);
     }
   }, [genStatus]);
 
@@ -875,15 +770,16 @@ export default function App() {
     </div>
   );
 
-  const toggleLineStatus = (id: string, action: 'remove' | 'restore' | 'regenerate') => {
+  const toggleLineStatus = (id: string, action: 'restore' | 'regenerate') => {
     if (!script) return;
     setScript(prev => prev ? {
       ...prev,
       lines: prev.lines.map(l => {
         if (l.id === id) {
-          if (action === 'remove') return { ...l, audioStatus: 'removed' };
+          // regenerate: send back to queue but keep audioUrl cached so Restore works
+          if (action === 'regenerate') return { ...l, audioStatus: 'pending' };
+          // restore: bring back cached audio
           if (action === 'restore') return { ...l, audioStatus: l.audioUrl ? 'completed' : 'pending' };
-          if (action === 'regenerate') return { ...l, audioStatus: 'pending', audioUrl: undefined };
         }
         return l;
       })
@@ -1000,38 +896,31 @@ export default function App() {
                 <div className="flex items-center gap-2 ml-4">
                   {line.audioStatus === 'completed' && (
                     <>
-                      <button 
+                      <button
                         onClick={() => playPreview(line.id)}
                         className="p-2 hover:bg-zinc-200 rounded-lg text-zinc-600 transition-colors"
                         title="Play Preview"
                       >
                         <Volume2 className="w-4 h-4" />
                       </button>
-                      <button 
-                        onClick={() => toggleLineStatus(line.id, 'remove')}
-                        className="p-2 text-zinc-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all"
-                        title="Remove/Regenerate"
+                      <button
+                        onClick={() => toggleLineStatus(line.id, 'regenerate')}
+                        className="p-2 text-zinc-400 hover:text-amber-600 hover:bg-amber-50 rounded-lg transition-all"
+                        title="Regenerate"
                       >
-                        <X className="w-4 h-4" />
+                        <RotateCcw className="w-4 h-4" />
                       </button>
                     </>
                   )}
-                  
-                  {line.audioStatus === 'removed' && (
-                    <div className="flex gap-1">
-                      <button 
-                        onClick={() => toggleLineStatus(line.id, 'restore')}
-                        className="px-2 py-1 bg-zinc-200 text-zinc-600 rounded-lg text-[10px] font-bold hover:bg-zinc-300"
-                      >
-                        RESTORE
-                      </button>
-                      <button 
-                        onClick={() => toggleLineStatus(line.id, 'regenerate')}
-                        className="px-2 py-1 bg-amber-100 text-amber-700 rounded-lg text-[10px] font-bold hover:bg-amber-200"
-                      >
-                        REGEN
-                      </button>
-                    </div>
+
+                  {(line.audioStatus === 'pending' || line.audioStatus === 'generating') && line.audioUrl && (
+                    <button
+                      onClick={() => toggleLineStatus(line.id, 'restore')}
+                      className="px-2 py-1 bg-zinc-200 text-zinc-600 rounded-lg text-[10px] font-bold hover:bg-zinc-300"
+                      title="Restore cached audio"
+                    >
+                      RESTORE
+                    </button>
                   )}
                 </div>
               </div>
