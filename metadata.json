@@ -1,0 +1,5 @@
+{
+  "name": "The Reader: Actor's Audition Partner",
+  "description": "Practice your script with a monotone AI reader that listens to your lines and responds in real-time.",
+  "requestFramePermissions": ["microphone"]
+}
