@@ -75,6 +75,7 @@ export default function PracticeStage({
   const [highlightedWordIndex, setHighlightedWordIndex] = useState(-1);
   const [lineProgress, setLineProgress] = useState(0);
 
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const liveSessionRef = useRef<LiveSession | null>(null);
   const pendingMicStreamRef = useRef<MediaStream | null>(null);
   const currentLineIndexRef = useRef(-1);
@@ -91,6 +92,19 @@ export default function PracticeStage({
   useEffect(() => {
     setLineProgress(0);
     setHighlightedWordIndex(-1);
+  }, [currentLineIndex]);
+
+  // Auto-scroll active line into view
+  useEffect(() => {
+    if (currentLineIndex < 0 || !scrollContainerRef.current) return;
+    const container = scrollContainerRef.current;
+    const el = container.querySelector(`[data-line-index="${currentLineIndex}"]`) as HTMLElement | null;
+    if (!el) return;
+    const containerBottom = container.getBoundingClientRect().bottom;
+    const elBottom = el.getBoundingClientRect().bottom;
+    if (elBottom > containerBottom - container.clientHeight * 0.2) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
   }, [currentLineIndex]);
 
   // Prompt mic permission immediately on mount (all modes)
@@ -192,6 +206,8 @@ export default function PracticeStage({
         startListening();
       }
     } else {
+      currentLineIndexRef.current = -1;
+      setCurrentLineIndex(-1);
       setIsPracticing(false);
     }
   }, [script]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -226,6 +242,8 @@ export default function PracticeStage({
           playLine(nextIndex);
         }
       } else {
+        currentLineIndexRef.current = -1;
+        setCurrentLineIndex(-1);
         setIsPracticing(false);
       }
     };
@@ -317,7 +335,10 @@ export default function PracticeStage({
 
     recognition.onerror = (event: SpeechRecognitionErrorEvent) => {
       console.error("Speech recognition error:", event.error);
-      if (event.error !== 'no-speech' && event.error !== 'aborted') {
+      if (event.error === 'not-allowed') {
+        setPracticeError("Microphone access was denied. Please progress lines manually.");
+        setIsListening(false);
+      } else if (event.error !== 'no-speech' && event.error !== 'aborted') {
         setPracticeError(`Speech recognition error: ${event.error}`);
         setIsListening(false);
       }
@@ -484,10 +505,15 @@ export default function PracticeStage({
       audioRafRef.current = null;
     }
     Object.values(audioRefs.current).forEach(a => { a.pause(); a.onended = null; });
-    currentLineIndexRef.current = -1;
-    setCurrentLineIndex(-1);
-    setIsPracticing(false);
-  }, [stopListening, audioRefs]);
+    currentLineIndexRef.current = 0;
+    setCurrentLineIndex(0);
+    setIsPracticing(true);
+    if (!script.lines[0].isUser) {
+      playLine(0);
+    } else {
+      startListening();
+    }
+  }, [stopListening, audioRefs, script, playLine, startListening]);
 
   return (
     <div className="max-w-4xl mx-auto h-[calc(100vh-12rem)] flex flex-col gap-8">
@@ -498,6 +524,12 @@ export default function PracticeStage({
             <span className="text-sm font-bold text-zinc-900">{userRole}</span>
           </div>
           <h2 className="text-xl font-bold text-zinc-900">{script.title}</h2>
+          {isListening && (
+            <div className="flex items-center gap-2 px-3 py-1.5 bg-red-50 border border-red-200 rounded-xl">
+              <Mic className="w-3.5 h-3.5 text-red-500" />
+              <span className="text-xs font-medium text-red-600">Listening...</span>
+            </div>
+          )}
         </div>
         <div className="flex items-center gap-2">
           <button
@@ -508,11 +540,11 @@ export default function PracticeStage({
           >
             <ChevronRight className="w-5 h-5" />
           </button>
-          {currentLineIndex >= 0 && (
+          {isPracticing && (
             <button
               onClick={startOver}
               className="p-3 bg-white border border-zinc-200 rounded-2xl hover:bg-zinc-50 text-zinc-600"
-              title="Start Over"
+              title="Restart"
             >
               <RotateCcw className="w-5 h-5" />
             </button>
@@ -550,7 +582,7 @@ export default function PracticeStage({
       )}
 
       <div className="flex-1 bg-white border border-zinc-200 rounded-[40px] overflow-hidden shadow-sm flex flex-col">
-        <div className="flex-1 overflow-y-auto p-12 space-y-12 scroll-smooth">
+        <div ref={scrollContainerRef} className="flex-1 overflow-y-auto px-12 pt-12 pb-4 space-y-12 scroll-smooth">
           {script.lines.map((line, i) => {
             const isActive = i === currentLineIndex;
             const isPast = i < currentLineIndex && currentLineIndex !== -1;
@@ -568,6 +600,7 @@ export default function PracticeStage({
             return (
               <motion.div
                 key={line.id}
+                data-line-index={i}
                 initial={false}
                 animate={{
                   opacity: isActive ? 1 : isPast ? 0.6 : 0.4,
@@ -617,7 +650,7 @@ export default function PracticeStage({
                             key={wi}
                             className={wi <= highlightedWordIndex ? "text-zinc-900" : "text-zinc-300"}
                           >
-                            {word}{' '}
+                            {word.replace(/^[*_]+|[*_]+$/g, '')}{' '}
                           </span>
                         ))}
                       </div>
