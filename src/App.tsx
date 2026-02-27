@@ -11,6 +11,7 @@ import {
   User,
   CheckCircle2,
   Play,
+  Pause,
   Mic,
   Settings2,
   ChevronRight,
@@ -119,15 +120,28 @@ export default function App() {
     currentLineIndexRef.current = currentLineIndex;
   }, [currentLineIndex]);
 
-  // Pre-request mic permission when entering practice stage with AI mode
+  // Prompt mic permission immediately on practice stage entry (all modes)
   useEffect(() => {
-    if (stage !== 'practice' || lineDetectionMode !== 'ai') return;
+    if (stage !== 'practice') return;
     navigator.mediaDevices.getUserMedia({ audio: true })
-      .then(stream => { pendingMicStreamRef.current = stream; })
+      .then(stream => {
+        if (lineDetectionMode === 'local') {
+          stream.getTracks().forEach(t => t.stop()); // just triggering dialog
+        }
+        // AI mode stream is stored by the effect below
+      })
       .catch(err => {
         console.error("Microphone access failed:", err);
         setPracticeError("Microphone access denied. Please allow microphone access and try again.");
       });
+  }, [stage]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Pre-request and hold mic stream for AI mode reuse
+  useEffect(() => {
+    if (stage !== 'practice' || lineDetectionMode !== 'ai') return;
+    navigator.mediaDevices.getUserMedia({ audio: true })
+      .then(stream => { pendingMicStreamRef.current = stream; })
+      .catch(() => { /* already reported by the effect above */ });
     return () => {
       if (pendingMicStreamRef.current) {
         pendingMicStreamRef.current.getTracks().forEach(t => t.stop());
@@ -372,16 +386,27 @@ export default function App() {
   }, [script]);
 
   const startPractice = async () => {
+    const startIndex = currentLineIndex >= 0 ? currentLineIndex : 0;
+    if (startIndex === 0) {
+      setCurrentLineIndex(0);
+      currentLineIndexRef.current = 0;
+    }
     setIsPracticing(true);
-    setCurrentLineIndex(0);
-    currentLineIndexRef.current = 0;
-
-    // If first line is reader, play it
-    if (script && !script.lines[0].isUser) {
-      playLine(0);
+    if (script && !script.lines[startIndex].isUser) {
+      playLine(startIndex);
     } else {
       startListening();
     }
+  };
+
+  const pausePractice = () => {
+    stopListening();
+    Object.values(audioRefs.current).forEach(audio => {
+      audio.pause();
+      audio.onended = null; // prevent auto-advance after pause
+    });
+    setIsPracticing(false);
+    // currentLineIndex intentionally NOT reset — keeps position for resume
   };
 
   const playLine = (index: number) => {
@@ -402,7 +427,7 @@ export default function App() {
           }
         } else {
           setIsPracticing(false);
-          setCurrentLineIndex(-1);
+          // Keep currentLineIndex at final line — Resume button shows, position preserved
         }
       };
       audio.onerror = (e) => {
@@ -413,6 +438,7 @@ export default function App() {
         audio.onended?.(new Event('ended') as any);
       };
       audio.play().catch(err => {
+        if (err.name === 'AbortError') return; // intentional pause interrupted play
         console.error("Playback failed:", err);
         setPracticeError("Could not play audio. Skipping to next line.");
         setTimeout(() => setPracticeError(null), 3000);
@@ -527,7 +553,7 @@ export default function App() {
       }
     } else {
       setIsPracticing(false);
-      setCurrentLineIndex(-1);
+      // Keep currentLineIndex at final line — Resume button shows, position preserved
     }
   }, [script]);
 
@@ -579,6 +605,8 @@ export default function App() {
     setHighlightedWordIndex(-1);
     setPracticeError(null);
 
+    let completed = false;
+
     recognition.onresult = (event: SpeechRecognitionEvent) => {
       let transcript = '';
       for (let i = event.resultIndex; i < event.results.length; i++) {
@@ -604,15 +632,16 @@ export default function App() {
 
       setHighlightedWordIndex(matchedCount - 1);
 
-      // Advance when 80%+ of words are matched
-      if (words.length > 0 && matchedCount / words.length >= 0.8) {
+      // Advance when 80%+ of words are matched (guard against multiple onresult firings)
+      if (!completed && words.length > 0 && matchedCount / words.length >= 0.8) {
+        completed = true;
         handleLineCompleted();
       }
     };
 
     recognition.onerror = (event: SpeechRecognitionErrorEvent) => {
       console.error("Speech recognition error:", event.error);
-      if (event.error !== 'no-speech') {
+      if (event.error !== 'no-speech' && event.error !== 'aborted') {
         setPracticeError(`Speech recognition error: ${event.error}`);
         setIsListening(false);
       }
@@ -1273,11 +1302,11 @@ export default function App() {
           >
             <ChevronRight className="w-5 h-5" />
           </button>
-          {isPracticing && (
+          {currentLineIndex >= 0 && (
             <button
-              onClick={() => jumpToLine(0)}
+              onClick={() => { setCurrentLineIndex(-1); currentLineIndexRef.current = -1; setIsPracticing(false); stopListening(); Object.values(audioRefs.current).forEach(a => { a.pause(); a.onended = null; }); }}
               className="p-3 bg-white border border-zinc-200 rounded-2xl hover:bg-zinc-50 text-zinc-600"
-              title="Restart"
+              title="Start Over"
             >
               <RotateCcw className="w-5 h-5" />
             </button>
@@ -1288,36 +1317,21 @@ export default function App() {
           >
             New Script
           </button>
-          {!isPracticing ? (
-            <button 
+          {isPracticing ? (
+            <button
+              onClick={pausePractice}
+              className="bg-zinc-900 text-white px-8 py-3 rounded-2xl font-bold hover:bg-zinc-800 flex items-center gap-2"
+            >
+              <Pause className="w-4 h-4 fill-current" /> Pause
+            </button>
+          ) : (
+            <button
               onClick={startPractice}
               className="bg-zinc-900 text-white px-8 py-3 rounded-2xl font-bold hover:bg-zinc-800 flex items-center gap-2"
             >
-              <Play className="w-4 h-4 fill-current" /> Start Run
+              <Play className="w-4 h-4 fill-current" />
+              {currentLineIndex >= 0 ? 'Resume' : 'Start Run'}
             </button>
-          ) : (
-            <div className="flex items-center gap-3 px-6 py-3 bg-zinc-100 rounded-2xl">
-              {isListening ? (
-                <>
-                  <div className="flex gap-1">
-                    {[1, 2, 3].map(i => (
-                      <motion.div
-                        key={i}
-                        animate={{ height: [8, 16, 8] }}
-                        transition={{ repeat: Infinity, duration: 0.6, delay: i * 0.1 }}
-                        className="w-1 bg-zinc-900 rounded-full"
-                      />
-                    ))}
-                  </div>
-                  <span className="text-sm font-bold text-zinc-900">Listening...</span>
-                </>
-              ) : (
-                <>
-                  <Volume2 className="w-4 h-4 text-zinc-900 animate-pulse" />
-                  <span className="text-sm font-bold text-zinc-900">Reader Speaking</span>
-                </>
-              )}
-            </div>
           )}
         </div>
       </div>
@@ -1343,16 +1357,22 @@ export default function App() {
                 key={line.id}
                 initial={false}
                 animate={{
-                  opacity: isActive ? 1 : isPast ? 0.3 : 0.1,
+                  opacity: isActive ? 1 : isPast ? 0.6 : 0.4,
                   scale: isActive ? 1 : 0.98,
                   x: isActive ? 0 : -10
                 }}
                 className={cn(
-                  "flex gap-8 transition-all duration-500 cursor-pointer",
-                  isActive && "relative"
+                  "flex gap-8 transition-all duration-500 cursor-pointer relative",
+                  isActive && "pt-5"
                 )}
                 onClick={() => jumpToLine(i)}
               >
+                {isActive && (
+                  <div className="absolute top-0 left-0 right-0 flex items-center gap-1 h-5">
+                    <ChevronRight className="w-4 h-4 text-zinc-900 shrink-0" />
+                    <div className="flex-1 h-px bg-zinc-900 opacity-40" />
+                  </div>
+                )}
                 <div className="w-32 shrink-0">
                   <span className={cn(
                     "text-xs font-black uppercase tracking-widest",
@@ -1401,9 +1421,6 @@ export default function App() {
                     </div>
                   </div>
                 </div>
-                {isActive && (
-                  <div className="absolute -left-6 top-0 bottom-0 w-1 bg-zinc-900 rounded-full" />
-                )}
               </motion.div>
             );
           })}
