@@ -177,6 +177,35 @@ export async function parseScript(text: string, isAdvanced: boolean = false): Pr
   };
 }
 
+/**
+ * Extracts a server-suggested retry delay from a Gemini API rate-limit error.
+ *
+ * When the API returns a 429, it may include a RetryInfo detail with a
+ * `retryDelay` field (e.g. "36s" or "36.257s"). This function parses the
+ * error's JSON message, locates that hint, and converts it to milliseconds
+ * plus a 1-second safety buffer. Returns null if no hint is present so
+ * callers can fall back to their own backoff strategy.
+ */
+export function parseRetryDelay(error: unknown): number | null {
+  try {
+    const message = (error as any)?.message;
+    if (!message) return null;
+    const parsed = JSON.parse(message);
+    const details: any[] = parsed?.error?.details;
+    if (!Array.isArray(details)) return null;
+    const retryInfo = details.find(
+      (d) => d?.['@type'] === 'type.googleapis.com/google.rpc.RetryInfo'
+    );
+    if (!retryInfo?.retryDelay) return null;
+    // retryDelay is a duration string like "36s" or "36.257660603s"
+    const match = String(retryInfo.retryDelay).match(/^(\d+(?:\.\d+)?)s$/);
+    if (!match) return null;
+    return Math.ceil(parseFloat(match[1]) * 1000) + 1000; // +1s buffer
+  } catch {
+    return null;
+  }
+}
+
 async function fetchAudioWithRetry(prompt: string, isPro: boolean, retries: number = 5, signal?: AbortSignal): Promise<string> {
   let currentAttemptDelay = isPro ? 0 : globalBackoffDelay;
 
@@ -249,12 +278,18 @@ async function fetchAudioWithRetry(prompt: string, isPro: boolean, retries: numb
       const isTransient = isRateLimit || error.message?.includes("OTHER");
       
       if (isTransient && i < retries - 1) {
-        // Increase backoff on error
-        if (!isPro) {
-          globalBackoffDelay = Math.min(MAX_BACKOFF, Math.max(2000, globalBackoffDelay * 2));
-          currentAttemptDelay = globalBackoffDelay;
+        // Prefer server-suggested delay over exponential backoff
+        const suggestedDelay = parseRetryDelay(error);
+        if (suggestedDelay !== null) {
+          currentAttemptDelay = suggestedDelay;
+          if (!isPro) globalBackoffDelay = suggestedDelay;
         } else {
-          currentAttemptDelay = Math.max(1000, currentAttemptDelay * 2 || 1000);
+          if (!isPro) {
+            globalBackoffDelay = Math.min(MAX_BACKOFF, Math.max(2000, globalBackoffDelay * 2));
+            currentAttemptDelay = globalBackoffDelay;
+          } else {
+            currentAttemptDelay = Math.max(1000, currentAttemptDelay * 2 || 1000);
+          }
         }
         
         console.warn(`[Gemini TTS] Transient error hit (${error.message}), retrying with ${currentAttemptDelay}ms delay... (Attempt ${i + 1}/${retries})`);
