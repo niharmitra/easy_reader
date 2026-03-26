@@ -1,13 +1,13 @@
-# Run and deploy your AI Studio app
+# Easy Reader
+I vibe coded this app to test out Google AI Studio and Gemini text to speech. After building the initial prototype with AI Studio, I downloaded it and enhanced it with Claude Code. 
 
-This contains everything you need to run your app locally.
-
-View your app in AI Studio: https://ai.studio/apps/d87979fc-fe81-403d-a320-4696f98eb9fa
+This app is designed to help actors practice for an audition.
+1. You upload a PDF of a script which gets parsed. You select your role, the AI will read the other characters
+2. We send requests to Gemini TTS to cache the AI voice lines
+3. The AI uses Google Chrome's speech recongition API to listen to your lines. It will only speak when you finish your part or you manually click.
 
 ## Run Locally
-
 **Prerequisites:**  Node.js
-
 
 1. Install dependencies:
    `npm install`
